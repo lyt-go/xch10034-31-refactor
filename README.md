@@ -75,3 +75,18 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 跨工作台接续（联防结案 → 报送收件）
+
+共用办理指令收拢在 `app/services/dispatch.py`，单独办理与接续办理走同一套分派口径；
+每次办结都在 `receipts` 表入账，回包迟到也能按原模块原条目取回回执。
+
+- `POST /api/{module}/{id}/continuation-seats` 开放继续办理席（重复开放幂等）。
+- 联防 `结束联动` 办结入账后，向等待中的席位签发本轮结案凭据（按轮次编号）。
+- `GET /api/{module}/{id}/continuation-seats` 报送列表页从本方席位取到结案凭据。
+- `POST /api/{module}/{id}/continuation` 凭结案凭据接续办理（成功或退回同一分派）；
+  凭据只服务同一次联防轮次的原收件单位，重复转办回放首次回执，不生成第二份受理。
+- `GET /api/{module}/{id}/receipts` 重新打开页面时取回已入账的办理回执。
+
+原有 `POST /api/{module}/{id}/actions` 路径、动作名与 `ActionResult` 回包格式均未改变，
+两个工作台互不调用对方的动作接口。

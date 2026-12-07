@@ -10,8 +10,16 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
+from app.schemas import (
+    ActionPayload,
+    ActionResult,
+    ContinuationPayload,
+    EntryPayload,
+    PageResult,
+    SeatPayload,
+)
 from app.services import service_for
+from app.services import continuation
 from app.store import store
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
@@ -121,4 +129,40 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
     entry, message = service.run_action(entry_id, payload.action.strip())
+    return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+# ── 办理回执与跨工作台接续端点（新增，不改变原有接口行为）──
+
+@router.get("/{module}/{entry_id}/receipts")
+def list_receipts(module: str, entry_id: int) -> dict[str, Any]:
+    """按原模块原条目取回已入账的办理回执。"""
+    service = require_service(module)
+    if service.get_entry(entry_id) is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
+    return {"items": store.receipts_for(module, entry_id)}
+
+
+@router.post("/{module}/{entry_id}/continuation-seats", response_model=ActionResult)
+def open_continuation_seat(module: str, entry_id: int, payload: SeatPayload) -> ActionResult:
+    """开放继续办理席，等待来源模块本轮结案凭据。"""
+    require_service(module)
+    seat, message = continuation.open_seat(
+        module, entry_id, payload.source_module.strip(), payload.source_entry_id)
+    return ActionResult(ok=seat is not None, message=message, entry=seat)
+
+
+@router.get("/{module}/{entry_id}/continuation-seats")
+def list_continuation_seats(module: str, entry_id: int) -> dict[str, Any]:
+    """列出本条目的继续办理席；结案回执送达后凭据随席位返回。"""
+    require_service(module)
+    return {"items": store.seats_for(module, entry_id)}
+
+
+@router.post("/{module}/{entry_id}/continuation", response_model=ActionResult)
+def continue_handling(module: str, entry_id: int, payload: ContinuationPayload) -> ActionResult:
+    """凭结案凭据接续办理；重复转办回放出首次入账的办理回执。"""
+    require_service(module)
+    entry, message = continuation.continue_with_credential(
+        module, entry_id, payload.credential.strip(), payload.action.strip())
     return ActionResult(ok=entry is not None, message=message, entry=entry)

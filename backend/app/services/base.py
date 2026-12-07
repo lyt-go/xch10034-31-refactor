@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.dispatch import dispatch_handling
 from app.store import store
 
 
@@ -15,6 +16,8 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 轮次结案动作：该动作办结入账后，向等待中的继续办理席签发本轮结案凭据。
+    ROUND_ACTION: str | None = None
 
     def list_entries(
         self,
@@ -64,29 +67,48 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        *,
+        via_credential: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        entry, message, _ = self.run_action_with_receipt(
+            entry_id, action, via_credential=via_credential)
+        return entry, message
+
+    def run_action_with_receipt(
+        self,
+        entry_id: int,
+        action: str,
+        *,
+        via_credential: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+        """执行动作并把办结结果入账；回包迟到时可凭回执重新取到这次办理。"""
         with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+            entry, message = self._run_action(entry_id, action)
+        receipt = None
+        if entry is not None:
+            receipt = store.record_receipt(
+                module=self.MODULE,
+                entry_id=entry_id,
+                action=action,
+                message=message,
+                status_after=str(entry.get("status", "")),
+                entry_snapshot=entry,
+                credential=via_credential,
+            )
+            self._after_receipt(action, receipt)
+        return entry, message, receipt
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry = store.find(self.MODULE, entry_id)
-        if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
-        target = self.ACTION_RULES.get(action)
-        if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
-        hold = self.ACTION_HOLD
-        if hold and action == hold['action']:
-            field = hold['match_field']
-            if not entry.get(field):
-                return None, f"缺少{field}，无法核验"
-            if any(row.get(field) == entry[field] and row['status'] == hold['source_status']
-                   for row in store.rows(hold['source'])):
-                return None, hold['message']
-        entry["status"] = target
-        entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
-        entry["abnormal"] = action in self.NEGATIVE_ACTIONS
-        return entry, f"{self.ENTITY}已{action}"
+        return dispatch_handling(self, entry_id, action)
+
+    def _after_receipt(self, action: str, receipt: dict[str, Any]) -> None:
+        """办结入账后的钩子：轮次结案动作向开放的继续办理席签发结案凭据。"""
+        if self.ROUND_ACTION and action == self.ROUND_ACTION:
+            store.close_round(self.MODULE, receipt["entry_id"], receipt["id"])
 
     def domain_snapshot(self) -> dict[str, Any]:
         """返回本模块的状态统计与业务对象，供其他模块读取。"""

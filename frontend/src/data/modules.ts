@@ -169,6 +169,12 @@ export const MODULES: ModuleMeta[] = [
     hold: null,
     actionTargets: {"编制信息": "已报送", "确认报送": "已接收", "接收确认": "退回重报", "退回修正": "待报送"},
     metrics: ["报送总数", "已接收信息", "退回重报数"],
+    receipts: true,
+    continuation: {
+      sourceModule: "cross_border",
+      sourceName: "跨境联防",
+      continueActions: ["确认报送", "接收确认"],
+    },
   },
   {
     key: "cross_border",
@@ -181,6 +187,7 @@ export const MODULES: ModuleMeta[] = [
     hold: null,
     actionTargets: {"发起协调": "已协调", "达成协议": "联动中", "联动实施": "已结束", "结束联动": "待协调"},
     metrics: ["联防总数", "联动中区域", "已结束联防"],
+    receipts: true,
   },
   {
     key: "compensation_fund",

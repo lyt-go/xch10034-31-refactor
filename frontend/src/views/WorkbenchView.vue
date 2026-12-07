@@ -60,6 +60,24 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.receipts"
+              class="link"
+              type="button"
+              :data-testid="`receipts-${row.id}`"
+              @click="toggleReceipts(row)"
+            >
+              回执
+            </button>
+            <button
+              v-if="meta.continuation"
+              class="link"
+              type="button"
+              :data-testid="`seats-${row.id}`"
+              @click="toggleSeats(row)"
+            >
+              办理席
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -70,6 +88,55 @@
       </tbody>
     </table></div>
 
+    <div v-if="receiptRowId !== null" class="side-panel" data-testid="receipt-panel">
+      <h3>办理回执：{{ meta.entity }} #{{ receiptRowId }}</h3>
+      <ul class="panel-list">
+        <li v-for="receipt in receipts" :key="receipt.id" :data-testid="`receipt-${receipt.id}`">
+          <span>{{ receipt.created_at }} · {{ receipt.action }} · {{ receipt.message }}</span>
+          <span v-if="receipt.round_seq" class="panel-tag">第 {{ receipt.round_seq }} 轮结案</span>
+        </li>
+        <li v-if="!receipts.length" class="panel-empty">暂无入账回执</li>
+      </ul>
+    </div>
+
+    <div v-if="seatRowId !== null && meta.continuation" class="side-panel" data-testid="seat-panel">
+      <h3>继续办理席：{{ meta.entity }} #{{ seatRowId }}</h3>
+      <div class="seat-open">
+        <label class="seat-source">
+          <span>{{ meta.continuation.sourceName }}编号</span>
+          <input v-model.number="seatSourceId" data-testid="seat-source-id" type="number" min="1" />
+        </label>
+        <button class="btn" data-testid="open-seat" type="button" @click="openSeatForRow">
+          开放继续办理席
+        </button>
+      </div>
+      <ul class="panel-list">
+        <li v-for="seat in seats" :key="seat.id" :data-testid="`seat-${seat.id}`">
+          <span>
+            {{ meta.continuation.sourceName }} #{{ seat.source_entry_id }} · {{ seat.receiver }} ·
+            {{ seat.status === 'open' ? '等待结案凭据' : '已接续' }}
+          </span>
+          <template v-if="seat.credential">
+            <code class="panel-tag" :data-testid="`seat-credential-${seat.id}`">{{ seat.credential }}</code>
+            <span v-if="seat.status === 'open'" class="seat-actions">
+              <button
+                v-for="action in meta.continuation.continueActions"
+                :key="action"
+                class="link"
+                type="button"
+                :data-testid="`continue-${seat.id}-${action}`"
+                @click="continueWithSeat(seat, action)"
+              >
+                {{ action }}
+              </button>
+            </span>
+          </template>
+          <span v-else class="panel-empty">结案凭据未送达</span>
+        </li>
+        <li v-if="!seats.length" class="panel-empty">尚未开放继续办理席</li>
+      </ul>
+    </div>
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
@@ -77,6 +144,7 @@
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
+        <p v-if="createError" class="error-text" data-testid="create-error">{{ createError }}</p>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
@@ -88,7 +156,8 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="actionError" class="error-text" data-testid="action-error">{{ actionError }}</span>
+      <span v-if="listError" class="error-text" data-testid="list-error">{{ listError }}</span>
     </footer>
   </section>
 </template>
@@ -97,24 +166,35 @@
 import { computed, onMounted, ref } from 'vue'
 
 import {
+  continueWithCredential,
   createEntry,
   downloadEntries,
   listEntries,
+  listReceipts,
+  listSeats,
   moduleMeta,
+  openSeat,
   runAction as applyAction,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { ContinuationSeat, EntryRow, Receipt } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
-const errorMessage = ref('')
+const listError = ref('')
+const actionError = ref('')
+const createError = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const receiptRowId = ref<number | null>(null)
+const receipts = ref<Receipt[]>([])
+const seatRowId = ref<number | null>(null)
+const seats = ref<ContinuationSeat[]>([])
+const seatSourceId = ref(1)
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -136,57 +216,118 @@ function resetFilters() {
 }
 
 async function exportRows() {
-  errorMessage.value = ''
+  listError.value = ''
   try {
     await downloadEntries(meta.key, filters.value)
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '导出失败'
+    listError.value = error instanceof Error ? error.message : '导出失败'
   }
 }
 
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
-  errorMessage.value = ''
+  createError.value = ''
   showCreate.value = true
 }
 
 async function submitCreate() {
   creating.value = true
-  errorMessage.value = ''
+  createError.value = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '登记失败'
+    createError.value = error instanceof Error ? error.message : '登记失败'
   } finally {
     creating.value = false
   }
 }
 
 async function runAction(action: string, row: EntryRow) {
-  errorMessage.value = ''
+  actionError.value = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    actionError.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
+async function toggleReceipts(row: EntryRow) {
+  const id = Number(row.id)
+  if (receiptRowId.value === id) {
+    receiptRowId.value = null
+    return
+  }
+  actionError.value = ''
+  try {
+    receipts.value = await listReceipts(meta.key, id)
+    receiptRowId.value = id
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : '办理回执读取失败'
+  }
+}
+
+async function toggleSeats(row: EntryRow) {
+  const id = Number(row.id)
+  if (seatRowId.value === id) {
+    seatRowId.value = null
+    return
+  }
+  seatRowId.value = id
+  await refreshSeats()
+}
+
+async function refreshSeats() {
+  if (seatRowId.value === null) return
+  actionError.value = ''
+  try {
+    seats.value = await listSeats(meta.key, seatRowId.value)
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : '继续办理席读取失败'
+  }
+}
+
+async function openSeatForRow() {
+  if (seatRowId.value === null || !meta.continuation) return
+  actionError.value = ''
+  try {
+    const result = await openSeat(
+      meta.key, seatRowId.value, meta.continuation.sourceModule, Number(seatSourceId.value) || 1)
+    if (!result.ok) throw new Error(result.message)
+    await refreshSeats()
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : '继续办理席开放失败'
+  }
+}
+
+async function continueWithSeat(seat: ContinuationSeat, action: string) {
+  if (!seat.credential) return
+  actionError.value = ''
+  try {
+    const result = await continueWithCredential(meta.key, seat.entry_id, seat.credential, action)
+    if (!result.ok) throw new Error(result.message)
+    await reload()
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : '接续办理失败'
   }
 }
 
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
-  errorMessage.value = ''
+  listError.value = ''
   try {
     const payload = await listEntries(meta.key, filters.value)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    await refreshSeats()
   } catch (error) {
-    if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
+    if (current === requestNumber) listError.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 

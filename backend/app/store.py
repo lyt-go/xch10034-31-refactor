@@ -2,12 +2,36 @@
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 
 from app.seed import SEED_ROWS
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _receipt_from_row(row) -> dict:
+    keys = (
+        "id", "module", "entry_id", "action", "message", "status_after",
+        "entry_json", "round_seq", "credential", "created_at",
+    )
+    receipt = dict(zip(keys, row))
+    receipt["entry"] = json.loads(receipt.pop("entry_json"))
+    return receipt
+
+
+def _seat_from_row(row) -> dict:
+    keys = (
+        "id", "module", "entry_id", "source_module", "source_entry_id",
+        "receiver", "status", "credential", "receipt_id", "created_at",
+    )
+    return dict(zip(keys, row))
 
 
 class Store:
@@ -18,6 +42,34 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS receipts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    module TEXT NOT NULL,
+                    entry_id INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    status_after TEXT,
+                    entry_json TEXT NOT NULL,
+                    round_seq INTEGER,
+                    credential TEXT,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS continuation_seats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    module TEXT NOT NULL,
+                    entry_id INTEGER NOT NULL,
+                    source_module TEXT NOT NULL,
+                    source_entry_id INTEGER NOT NULL,
+                    receiver TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    credential TEXT,
+                    receipt_id INTEGER,
+                    created_at TEXT NOT NULL
+                )"""
             )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
@@ -65,6 +117,123 @@ class Store:
 
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
+
+    # ── 办理回执：每次办结都入账，回包迟到也能按原模块原条目取回 ──
+
+    def record_receipt(
+        self,
+        *,
+        module,
+        entry_id,
+        action,
+        message,
+        status_after,
+        entry_snapshot,
+        credential=None,
+    ):
+        with closing(self.connect()) as db, db:
+            cursor = db.execute(
+                """INSERT INTO receipts
+                   (module, entry_id, action, message, status_after, entry_json, credential, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    module, entry_id, action, message, status_after,
+                    json.dumps(entry_snapshot, ensure_ascii=False), credential, _now(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM receipts WHERE id=?", (cursor.lastrowid,)
+            ).fetchone()
+        return _receipt_from_row(row)
+
+    def receipts_for(self, module, entry_id):
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT * FROM receipts WHERE module=? AND entry_id=? ORDER BY id",
+                (module, entry_id),
+            ).fetchall()
+        return [_receipt_from_row(row) for row in rows]
+
+    def receipt_by_credential(self, credential):
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT * FROM receipts WHERE credential=? ORDER BY id", (credential,)
+            ).fetchone()
+        return _receipt_from_row(row) if row else None
+
+    # ── 继续办理席与结案凭据：跨工作台接续只认同轮次原收件单位 ──
+
+    def open_seat(self, module, entry_id, source_module, source_entry_id, receiver):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT * FROM continuation_seats
+                   WHERE module=? AND entry_id=? AND source_module=? AND source_entry_id=?
+                   AND status='open'""",
+                (module, entry_id, source_module, source_entry_id),
+            ).fetchone()
+            created = False
+            if row is None:
+                cursor = db.execute(
+                    """INSERT INTO continuation_seats
+                       (module, entry_id, source_module, source_entry_id, receiver, status, created_at)
+                       VALUES (?,?,?,?,?,'open',?)""",
+                    (module, entry_id, source_module, source_entry_id, receiver, _now()),
+                )
+                row = db.execute(
+                    "SELECT * FROM continuation_seats WHERE id=?", (cursor.lastrowid,)
+                ).fetchone()
+                created = True
+        return _seat_from_row(row), created
+
+    def seats_for(self, module, entry_id):
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT * FROM continuation_seats WHERE module=? AND entry_id=? ORDER BY id",
+                (module, entry_id),
+            ).fetchall()
+        return [_seat_from_row(row) for row in rows]
+
+    def seat_by_credential(self, credential):
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT * FROM continuation_seats WHERE credential=?", (credential,)
+            ).fetchone()
+        return _seat_from_row(row) if row else None
+
+    def close_round(self, module, entry_id, receipt_id):
+        """轮次结案：给结案回执编轮次号，并向等待中的开放席位签发本轮凭据。"""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT COALESCE(MAX(round_seq), 0) FROM receipts
+                   WHERE module=? AND entry_id=? AND round_seq IS NOT NULL""",
+                (module, entry_id),
+            ).fetchone()
+            round_seq = row[0] + 1
+            db.execute(
+                "UPDATE receipts SET round_seq=? WHERE id=?", (round_seq, receipt_id))
+            seats = db.execute(
+                """SELECT id FROM continuation_seats
+                   WHERE source_module=? AND source_entry_id=? AND status='open'""",
+                (module, entry_id),
+            ).fetchall()
+            tokens = []
+            for (seat_id,) in seats:
+                token = f"{module}-{entry_id}-r{round_seq}-{secrets.token_hex(4)}"
+                db.execute(
+                    "UPDATE continuation_seats SET credential=? WHERE id=?",
+                    (token, seat_id),
+                )
+                tokens.append(token)
+        return {"round_seq": round_seq, "credentials": tokens}
+
+    def consume_seat(self, seat_id, receipt_id):
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "UPDATE continuation_seats SET status='consumed', receipt_id=? WHERE id=?",
+                (receipt_id, seat_id),
+            )
 
     def overview(self):
         with closing(self.connect()) as db:

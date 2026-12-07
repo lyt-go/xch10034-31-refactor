@@ -14,3 +14,5 @@ class CrossBorderService(BaseModuleService):
     STATUS_ORDER = ["待协调", "已协调", "联动中", "已结束"]
     ACTION_RULES = {"发起协调": "已协调", "达成协议": "联动中", "联动实施": "已结束", "结束联动": "待协调"}
     NEGATIVE_ACTIONS = []
+    # 结束联动即本轮结案：入账后向等待中的报送继续办理席签发结案凭据。
+    ROUND_ACTION = "结束联动"

@@ -1,6 +1,13 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  ContinuationSeat,
+  EntryRow,
+  OverviewResult,
+  PageResult,
+  Receipt,
+} from '@/data/types'
 
 export { moduleMeta }
 
@@ -42,6 +49,46 @@ export async function runAction(
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
     body: JSON.stringify({ action }),
+  })
+  return await response.json()
+}
+
+export async function listReceipts(key: string, id: number): Promise<Receipt[]> {
+  const response = await request(`/api/${key}/${id}/receipts`)
+  if (!response.ok) throw new Error('办理回执读取失败')
+  const result = await response.json()
+  return result.items
+}
+
+export async function listSeats(key: string, id: number): Promise<ContinuationSeat[]> {
+  const response = await request(`/api/${key}/${id}/continuation-seats`)
+  if (!response.ok) throw new Error('继续办理席读取失败')
+  const result = await response.json()
+  return result.items
+}
+
+export async function openSeat(
+  key: string,
+  id: number,
+  sourceModule: string,
+  sourceEntryId: number,
+): Promise<ActionResult> {
+  const response = await request(`/api/${key}/${id}/continuation-seats`, {
+    method: 'POST',
+    body: JSON.stringify({ source_module: sourceModule, source_entry_id: sourceEntryId }),
+  })
+  return await response.json()
+}
+
+export async function continueWithCredential(
+  key: string,
+  id: number,
+  credential: string,
+  action: string,
+): Promise<ActionResult> {
+  const response = await request(`/api/${key}/${id}/continuation`, {
+    method: 'POST',
+    body: JSON.stringify({ credential, action }),
   })
   return await response.json()
 }

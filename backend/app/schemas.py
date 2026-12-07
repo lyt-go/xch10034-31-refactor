@@ -29,3 +29,13 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+
+
+class SeatPayload(BaseModel):
+    source_module: str
+    source_entry_id: int
+
+
+class ContinuationPayload(BaseModel):
+    credential: str
+    action: str
